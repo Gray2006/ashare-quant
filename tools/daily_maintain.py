@@ -169,8 +169,9 @@ def step_min5(fp, top: int = 300) -> None:
         if not codes:
             log("  取不到票列表", fp)
             return
-        # 并上已经有历史的票:流动性轮换会让人断档,覆盖不连贯
-        sticky = codes_with_min5(min_days=5, limit=150)
+        # 并上已经有历史的票:流动性轮换会让人断档,覆盖不连贯。
+        # 必须 exclude 掉 top 再取,否则 limit 被已在 top 里的票吃光(见 fetch_min5)
+        sticky = codes_with_min5(min_days=5, limit=150, exclude=set(codes))
         merged = merge_sticky(codes, sticky)
         if len(merged) > len(codes):
             log(f"  并上 {len(merged) - len(codes)} 只有历史的票(共 {len(merged)} 只)", fp)
