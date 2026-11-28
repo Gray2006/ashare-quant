@@ -261,6 +261,37 @@ def looks_reset(equity: float, market_value: float, initial: float,
         return False
 
 
+def should_rebaseline(reset_looking: bool, days_since_last: int | None,
+                      limit: int = 3) -> bool:
+    """疑似重置连续 N 天以上 → 认了,以当前为新基线继续记录。
+
+    为什么需要:跳过快照不写库,prev_equity 就永远停在旧值,
+    「疑似重置」这个判断会**每天都成立**,权益曲线从此永久断掉。
+    2026-11-26 账户真被重置(持仓 64 万凭空消失、当天无任何成交),
+    之后每一轮都跳过 —— 曲线停在 11-25。
+
+    容忍 3 天:可能是网关临时读不到状态;连续 3 天还这样,那就是真重置。
+    """
+    if not reset_looking:
+        return False
+    if days_since_last is None:
+        return False
+    return int(days_since_last) >= int(limit)
+
+
+def _days_since(day: str | None, today: str | None = None) -> int | None:
+    """距某天过了几天(算不出来返回 None)。"""
+    if not day:
+        return None
+    import datetime as dt
+    try:
+        d0 = dt.date.fromisoformat(str(day)[:10])
+        d1 = dt.date.fromisoformat(str(today)[:10]) if today else dt.date.today()
+        return (d1 - d0).days
+    except (ValueError, TypeError):
+        return None
+
+
 def step_equity(fp) -> None:
     """给模拟账户记一条当日权益快照(离线:持仓 + 收盘价)。"""
     log("⑨ 权益快照…", fp)
@@ -296,10 +327,11 @@ def step_equity(fp) -> None:
                 acc = gw.account()
                 try:
                     prev = _store().conn.execute(
-                        "SELECT equity FROM sl_equity WHERE account=? "
+                        "SELECT day, equity FROM sl_equity WHERE account=? "
                         "ORDER BY day DESC LIMIT 1", (name,)).fetchone()
                     prev_eq = float(prev["equity"]) if prev else None
                 except Exception:  # noqa: BLE001
+                    prev = None
                     prev_eq = None
                 # 当天有成交 → 正常清仓,不是重置
                 try:
@@ -316,9 +348,13 @@ def step_equity(fp) -> None:
                                float(acc.get("market_value") or 0),
                                float(acc.get("initial") or 0), prev_eq,
                                had_trades=had):
-                    log(f"  {name}:疑似账户被重置(现金回到初始、无持仓),"
-                        f"跳过本次快照", fp)
-                    continue
+                    gap = _days_since(prev["day"] if prev else None)
+                    if not should_rebaseline(True, gap):
+                        log(f"  {name}:疑似账户被重置(现金回到初始、无持仓),"
+                            f"跳过本次快照", fp)
+                        continue
+                    log(f"  {name}:疑似重置已持续 {gap} 天,判定为真实重置,"
+                        f"以当前为新基线继续记录", fp)
                 dr.snapshot(account=name, equity=float(acc.get("total") or 0),
                             cash=float(acc.get("cash") or 0),
                             market_value=float(acc.get("market_value") or 0))
