@@ -56,11 +56,21 @@ def test_random_factor_low_hit_ratio() -> None:
 
 
 def test_profiles_have_hit_floor() -> None:
-    """两个档位都要配 ic_hit_floor,否则门槛形同虚设。"""
+    """两个档位都要有 ic_hit_floor 字段(0.0 = 关闭)。"""
     for name in ("steady", "attack"):
         pf = ps.PROFILES[name]
         assert "ic_hit_floor" in pf, f"{name} 没配 ic_hit_floor"
-        assert 0.0 < float(pf["ic_hit_floor"]) <= 1.0
+        assert 0.0 <= float(pf["ic_hit_floor"]) <= 1.0
+
+
+def test_hit_floor_default_off() -> None:
+    """默认关闭 —— 2026-11-29 回测证明 0.55 反而更差(次日 -0.14%, t=-1.49)。
+
+    保留代码是为了以后换因子池时能再试,不是因为它现在有用。
+    """
+    for name in ("steady", "attack"):
+        assert float(ps.PROFILES[name]["ic_hit_floor"]) == 0.0, (
+            f"{name} 的 ic_hit_floor 又开了 —— 先跑回测证明有用再开")
 
 
 def test_scan_reports_dropped() -> None:
