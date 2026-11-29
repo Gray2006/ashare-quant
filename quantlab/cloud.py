@@ -52,12 +52,32 @@ def _conf() -> dict:
               or d.get("base_url") or "")
     key = str(os.environ.get("GRAY_CLOUD_KEY") or c.get("key")
               or d.get("public_key") or "")
+    key = _plain_key(key)
     return {
         "base_url": url.rstrip("/"),
         "key": key,
         "enabled": bool(c.get("enabled")),
         "timeout": float(c.get("timeout") or TIMEOUT),
     }
+
+
+def _plain_key(key: str) -> str:
+    """config.json 里的凭据字段可能是 DPAPI 密文(`dpapi1:` 开头)。
+
+    直接拿密文去拼 `Authorization: Bearer` 服务端只会回 401 ——
+    2026-11-29 查到的「数据回流一直报 访问 key 无效」就是这条。
+    这里兜一道:是密文就解,解不开就当没配(宁可报「还没填 key」,
+    也别拿一串 dpapi1:… 去撞服务端)。
+    """
+    if not key:
+        return ""
+    try:
+        from . import secure
+        if secure.is_protected(key):
+            return str(secure.unprotect_text(key) or "")
+    except Exception:  # noqa: BLE001
+        return ""
+    return key
 
 
 def _check_url(url: str) -> None:

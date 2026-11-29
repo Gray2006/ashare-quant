@@ -210,8 +210,19 @@ class SettingsPage(QWidget):
             d = {}
         self.fb_url.setText(str(self.cfg.get("cloud.base_url", "")
                                 or d.get("base_url") or ""))
-        self.fb_key.setText(str(self.cfg.get("cloud.key", "")
-                                or d.get("public_key") or ""))
+        # key 可能是 DPAPI 密文:别把 dpapi1:… 直接铺进输入框,否则用户
+        # 一保存就把密文原样写回(看着正常、实际能解,但人没法确认配的是哪把)。
+        raw_key = str(self.cfg.get("cloud.key", "") or d.get("public_key") or "")
+        try:
+            from .. import secure
+            protected = bool(secure.is_protected(raw_key))
+        except Exception:  # noqa: BLE001
+            protected = False
+        if protected:
+            self.fb_key.setText("")
+            self.fb_key.setPlaceholderText("已配置(加密保存),留空表示不修改")
+        else:
+            self.fb_key.setText(raw_key)
         on = bool(self.cfg.get("feedback.enabled", False))
         self.fb_on.blockSignals(True)
         self.fb_on.setChecked(on)
@@ -231,7 +242,9 @@ class SettingsPage(QWidget):
         on = bool(self.fb_on.isChecked())
         self.cfg.set("cloud.enabled", on)
         self.cfg.set("cloud.base_url", self.fb_url.text().strip().rstrip("/"))
-        self.cfg.set("cloud.key", self.fb_key.text().strip())
+        key = self.fb_key.text().strip()
+        if key:                      # 留空 = 不改,避免把加密值覆盖成空
+            self.cfg.set("cloud.key", key)
         self.cfg.set("feedback.enabled", on, save=True)
         try:
             from .. import feedback
@@ -289,8 +302,10 @@ class SettingsPage(QWidget):
             if r.get("error"):
                 self.hint.setText(f"上传失败:{r['error']}")
             else:
-                self.hint.setText(f"已上传 {r.get('sent', 0)} 条,剩余 "
-                                  f"{r.get('left', 0)} 条")
+                extra = f",被拒 {r['rejected']} 条" if r.get("rejected") else ""
+                note = f"({r['note']})" if r.get("note") else ""
+                self.hint.setText(f"已上传 {r.get('sent', 0)} 条{extra},"
+                                  f"剩余 {r.get('left', 0)} 条{note}")
         except Exception as e:  # noqa: BLE001
             self.hint.setText(f"上传失败:{str(e)[:90]}")
         self._refresh_queue()

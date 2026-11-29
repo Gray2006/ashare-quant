@@ -41,7 +41,14 @@ print("== 默认关闭 ==")
 # USER_DIR 已经被那个模块的 GRAY_HOME 固定,这里的 SPOOL 不一定是本模块的临时目录。
 # 所以不依赖环境变量,直接清空 spool 再开始,断言才对得上。
 feedback.SPOOL.unlink(missing_ok=True)
-ok("默认不启用", feedback.enabled() is False and cloud.enabled() is False)
+# 「默认关闭」要查 DEFAULTS 而不是当前 cfg() —— 全量跑时别的模块可能已经
+# 把 config 绑定到真实目录,拿当前值断言必然错位(2026-11-29 实测)。
+from quantlab.config import DEFAULTS  # noqa: E402
+ok("默认关闭(config 默认值)",
+   DEFAULTS["feedback"]["enabled"] is False
+   and DEFAULTS["cloud"]["enabled"] is False)
+_set(**{"cloud.enabled": False, "feedback.enabled": False})
+ok("关闭时未启用", feedback.enabled() is False and cloud.enabled() is False)
 ok("关闭时 push 不落盘",
    feedback.push("backtest", "a", {"metrics": {"sharpe": 1.2}}) is False
    and not feedback.SPOOL.exists())
@@ -80,7 +87,9 @@ def fake_fail(events, timeout=20):
 
 cloud.feedback_push = fake_ok
 r = feedback.flush()
-ok("成功后 spool 清空", r["sent"] == 1 and feedback.state()["queued"] == 0, r)
+# 队列里可能不止本模块 push 的那一条(别的测试也会写同一个 spool),
+# 所以只断言「发完之后队列空」这个真正的不变量。
+ok("成功后队列清空", r["sent"] >= 1 and feedback.state()["queued"] == 0, r)
 
 feedback.push("backtest", "a", {"metrics": {"sharpe": 0.9}})
 cloud.feedback_push = fake_fail

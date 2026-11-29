@@ -9,12 +9,18 @@
   3. **失败不丢**。开启后先写本地 spool.jsonl,上传成功才删;断网/服务端挂掉
      就攒着,上限 5000 条,超了丢最旧的。
 
+两个方向:
+  * 上传 —— `push()` 记样本,后台线程 `flush()` 发出去
+  * 下载 —— `priors()` 拉群体先验(缓存 6 小时),`shrink_params()` 把本地参数
+    按样本量往群体均值拉。只上传不下载等于白开回流。
+
 开关在设置页;首次打开会弹窗说明「发什么、不发什么」。
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import re
 import threading
 import time
 
@@ -140,8 +146,8 @@ def _count() -> int:
 
 
 def flush(force: bool = False, timeout: float = SEND_TIMEOUT) -> dict:
-    """把 spool 里的一批发出去。返回 {sent,left,error?}。"""
-    res = {"sent": 0, "left": _count()}
+    """把 spool 里的一批发出去。返回 {sent, rejected, left, error?}。"""
+    res: dict = {"sent": 0, "rejected": 0, "left": _count()}
     if not enabled():
         res["error"] = "数据回流未开启"
         return res
@@ -164,11 +170,24 @@ def flush(force: bool = False, timeout: float = SEND_TIMEOUT) -> dict:
             from . import cloud
             r = cloud.feedback_push(events, timeout=timeout)
             if r.get("ok"):
+                # 服务端会分别回 accepted / duplicated / rejected。
+                # 以前只看 accepted,被拒的那批被算进「已发送」直接删掉 ——
+                # 数据悄悄丢了,界面上还显示「已上传 N 条」(2026-11-29 实测:
+                # 一条 ts 超范围的样本就是被这样吃掉的)。
                 acc = int(r.get("accepted") or 0) + int(r.get("duplicated") or 0)
-                drop = acc if acc > 0 else len(batch)
+                rej = int(r.get("rejected") or 0)
+                drop = acc + rej
+                if drop <= 0:          # 老服务端不回计数,按整批处理
+                    acc, drop = len(batch), len(batch)
                 SPOOL.write_text("\n".join(keep[drop - len(batch):]) +
                                  ("\n" if keep else ""), encoding="utf-8")
-                res["sent"] = drop
+                res["sent"] = acc
+                res["rejected"] = rej
+                if rej:
+                    errs = r.get("errors") or []
+                    # 被拒是永久性的,不设 error:别让后台线程拿它做退避重试
+                    res["note"] = (f"服务端拒收 {rej} 条"
+                                   + (f":{str(errs[0])[:80]}" if errs else ""))
             else:
                 res["error"] = str(r.get("error") or "服务端拒收")
         res["left"] = _count()
@@ -204,3 +223,142 @@ def stop() -> None:
 
 def state() -> dict:
     return {"enabled": enabled(), "queued": _count()}
+
+
+# ---------------------------------------------------------------- 群体先验
+# 回流不是只上传。上传的是「我跑了什么」,拿回来的是「别人跑出来什么」,
+# 后者才叫回流。2026-11-29 之前这一段在公开版里整段缺失:
+# selflearn._prior_shrink() 调 feedback.shrink_params(),AttributeError 被
+# try/except 吞掉 → 群体先验永远不生效,学习页永远「样本不足」。
+PRIOR_TTL = 6 * 3600          # 先验缓存 6 小时
+PRIOR_STRENGTH = 30.0         # 本地样本相当于多少条「虚拟群体样本」
+
+# 和服务端分桶的中心值一一对应;服务端改了桶边界这里要跟着改
+BUCKET_CENTERS = {
+    "per_position_pct": (0.04, 0.11, 0.20),
+    "stop_loss": (0.025, 0.055, 0.09),
+}
+
+# 策略名进文件名前要消毒:Windows 上 ':' 是 NTFS 备用数据流分隔符,
+# 'rule:xxx' 会写出一个 0 字节的隐形文件,glob 都看不见。
+_UNSAFE_FN = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+# 拉先验失败后的冷却。公开版随包的 key 只有上传权限,服务端会回
+# 403「这个 key 只能上传回流样本」—— 不冷却的话每次调参都去撞一次接口。
+_PRIOR_FAIL = {"at": 0.0, "ttl": 0.0}
+PRIOR_FAIL_TTL = 3600
+
+
+def _priors_cache(market: str, strategy: str = ""):
+    name = _UNSAFE_FN.sub("_", str(strategy or "all")).strip(". ")
+    return FEEDBACK_DIR / f"priors-{market}-{name or 'all'}.json"
+
+
+def priors(market: str = "a", strategy: str = "",
+           max_age: float = PRIOR_TTL) -> dict:
+    """群体先验,带本地缓存。拿不到返回 {},调用方自己退回本地。
+
+    公开版随包的 key 是「只上传」的,读先验会 403。这不是故障,是服务端
+    的权限设计 —— 所以失败后安静冷却一小时,别反复打接口。
+    """
+    try:
+        now = time.time()
+        if now - float(_PRIOR_FAIL.get("at") or 0) < float(_PRIOR_FAIL.get("ttl") or 0):
+            return {}
+        market = "a"                      # 公开版只有 A 股
+        _ensure_dir()
+        cache = _priors_cache(market, strategy)
+        if cache.exists() and time.time() - cache.stat().st_mtime < max_age:
+            try:
+                return json.loads(cache.read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001
+                pass
+        if not enabled():
+            return {}
+        from . import cloud
+        doc = cloud.feedback_priors(market, strategy)
+        if doc.get("ok"):
+            cache.write_text(json.dumps(doc, ensure_ascii=False),
+                             encoding="utf-8")
+            _PRIOR_FAIL.update({"at": 0.0, "ttl": 0.0})
+        return doc
+    except Exception:  # noqa: BLE001
+        _PRIOR_FAIL.update({"at": time.time(), "ttl": PRIOR_FAIL_TTL})
+        return {}
+
+
+def _best_centers(doc: dict, min_n: int = 20) -> dict:
+    """先验文档 → {参数名: 最优桶中心值}。只认 n 够大、胜率下界最高的桶。"""
+    best: dict[str, dict] = {}
+    for row in doc.get("params") or []:
+        if int(row.get("n") or 0) < min_n:
+            continue
+        key = str(row.get("name") or "")
+        cur = best.get(key)
+        if cur is None or float(row.get("win_lb") or 0) > float(cur.get("win_lb") or 0):
+            best[key] = row
+    out: dict[str, float] = {}
+    for name, row in best.items():
+        cs = BUCKET_CENTERS.get(name)
+        if cs and 0 <= int(row.get("idx") or 0) < len(cs):
+            out[name] = cs[int(row["idx"])]
+    return out
+
+
+def bootstrap_params(market: str = "a", strategy: str = "") -> dict:
+    """冷启动:本地还没有参数版本时,用群体最优桶的中心值起步。
+
+    只给「仓位比例 / 止损」—— 这两个服务端按桶统计过,其余参数没有可靠口径。
+    """
+    doc = priors(market, strategy)
+    if not doc.get("sufficient"):
+        return {}
+    return _best_centers(doc)
+
+
+def shrink_params(market: str, strategy: str, local: dict, n_local: int,
+                  strength: float = PRIOR_STRENGTH) -> dict:
+    """样本少时把本地估计往群体均值拉。
+
+    权重 n_local/(n_local+strength):本地一条都没有就全用群体值,
+    攒够 strength*3 条后群体权重不到 10%,基本等于自己说了算。
+    只返回变化 ≥5% 的参数,免得每轮都写一版新参数。
+    """
+    try:
+        n_local = max(0, int(n_local or 0))
+        if n_local >= strength * 3:
+            return {}
+        doc = priors(market, strategy)
+        if not doc.get("sufficient"):
+            return {}
+        centers = _best_centers(doc)
+        if not centers:
+            return {}
+        w = n_local / float(n_local + max(1.0, float(strength)))
+        out: dict[str, float] = {}
+        for name, prior_v in centers.items():
+            if name not in local:
+                continue
+            try:
+                v = float(local[name])
+            except (TypeError, ValueError):
+                continue
+            if v <= 0:
+                continue
+            new = w * v + (1.0 - w) * float(prior_v)
+            if abs(new - v) / v >= 0.05:
+                out[name] = round(new, 4)
+        return out
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def cached_priors(market: str = "a", strategy: str = "") -> dict:
+    """只读缓存,不联网。界面展示用。"""
+    try:
+        cache = _priors_cache("a", strategy)
+        if cache.exists():
+            return json.loads(cache.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        pass
+    return {}
