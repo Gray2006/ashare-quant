@@ -92,6 +92,8 @@ class SettingsPage(QWidget):
         fb_form.addRow("访问 key", self.fb_key)
         fb_row = QHBoxLayout()
         btn_flush = QPushButton("立即上传")
+        btn_flush.setToolTip("平时不用点:开启后后台会自动上传"
+                             "(有新样本约 30 秒内发,否则按间隔轮询)")
         btn_flush.clicked.connect(self._flush_feedback)
         btn_test = QPushButton("测试连接")
         btn_test.clicked.connect(self._test_feedback)
@@ -314,9 +316,25 @@ class SettingsPage(QWidget):
         try:
             from .. import feedback
             st = feedback.state()
+            if not st.get("switch"):
+                self.fb_queue.setText("未开启")
+                return
+            if not st.get("cloud"):
+                self.fb_queue.setText("已开启,但服务端地址或 key 没配好")
+                return
+            if not st.get("worker"):
+                # 设置页是启动时预建的,可能早于 main_window 起线程;
+                # start() 幂等,这里补一手,别让状态显示成「没在跑」
+                try:
+                    feedback.start()
+                    st = feedback.state()
+                except Exception:  # noqa: BLE001
+                    pass
+            mins = max(1, int(st.get("interval") or 1800) // 60)
+            auto = (f"自动上传中(每 {mins} 分钟)"
+                    if st.get("worker") else "自动上传线程未启动")
             self.fb_queue.setText(
-                f"本地待上传 {st.get('queued', 0)} 条"
-                if st.get("enabled") else "未开启")
+                f"{auto} · 待上传 {st.get('queued', 0)} 条")
         except Exception:  # noqa: BLE001
             self.fb_queue.setText("")
 

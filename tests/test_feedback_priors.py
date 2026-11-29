@@ -116,6 +116,39 @@ def test_shrink_skips_tiny_change(monkeypatch):
     assert feedback.shrink_params("a", "s", {"per_position_pct": 0.195}, 60) == {}
 
 
+def test_push_wakes_worker(monkeypatch):
+    """新样本要叫醒后台线程,不能干等到下一个 interval。"""
+    from quantlab import feedback
+
+    monkeypatch.setattr(feedback, "enabled", lambda: True)
+    monkeypatch.setattr(feedback, "_ensure_dir", lambda: None)
+    feedback._WAKE.clear()
+    try:
+        assert feedback.push("backtest", "a", {"metrics": {"sharpe": 1.0}}) is True
+        assert feedback._WAKE.is_set(), "push 之后没叫醒发送线程"
+    finally:
+        feedback._WAKE.clear()
+
+
+def test_state_reports_worker_and_cloud(monkeypatch):
+    from quantlab import cloud, feedback
+
+    monkeypatch.setattr(feedback, "_count", lambda: 3)
+    monkeypatch.setattr(cloud, "enabled", lambda: True)
+    st = feedback.state()
+    assert st["queued"] == 3
+    assert "worker" in st and "cloud" in st and "switch" in st
+
+
+def test_start_noop_when_disabled(monkeypatch):
+    from quantlab import feedback
+
+    monkeypatch.setattr(feedback, "enabled", lambda: False)
+    feedback._THREAD = None
+    feedback.start()
+    assert feedback._THREAD is None
+
+
 def test_flush_counts_rejected_separately(monkeypatch, tmp_path):
     """服务端拒收的样本不能算成「已上传」——以前会被静默删掉。"""
     from quantlab import cloud, feedback

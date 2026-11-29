@@ -39,6 +39,7 @@ PRIVACY_STRIP = ("key", "secret", "token", "passwd", "password", "account_no",
 
 _LOCK = threading.Lock()
 _STOP = threading.Event()
+_WAKE = threading.Event()          # 有新样本时叫醒发送线程
 _THREAD: threading.Thread | None = None
 
 
@@ -120,6 +121,8 @@ def push(kind: str, market: str, payload: dict, *, event_id: str = "",
             with open(SPOOL, "a", encoding="utf-8") as f:
                 f.write(line + "\n")
             _trim_spool()
+        # 有新样本就叫醒后台线程,别让它干等到下一个 interval
+        _WAKE.set()
         return True
     except Exception:  # noqa: BLE001
         return False
@@ -197,32 +200,66 @@ def flush(force: bool = False, timeout: float = SEND_TIMEOUT) -> dict:
 
 
 def _loop() -> None:
-    _STOP.wait(20)
+    """后台发送:有样本就发,没样本按 interval 轮询。
+
+    以前是死等 interval(默认 30 分钟)才看一次,而且开关快开快关会把线程
+    卡死。现在 push() 会叫醒这里,攒 30 秒合批发一次。
+    """
+    _STOP.wait(15)                 # 启动后先让界面起来
     backoff = 0.0
+    next_due = time.time()         # 队列里可能已经有上次没发完的
     while not _STOP.is_set():
-        r = flush()
-        backoff = min(max(backoff * 2, 120.0), 1800.0) if r.get("error") else 0.0
-        _STOP.wait(max(_conf()["interval"], backoff))
+        now = time.time()
+        if now >= next_due:
+            r = flush()
+            if r.get("error"):
+                backoff = min(max(backoff * 2, 120.0), 1800.0) if backoff else 120.0
+                next_due = now + backoff
+            else:
+                backoff = 0.0
+                next_due = now + _conf()["interval"]
+            continue
+        # 等下一次到期;期间被 push 叫醒就把发送提前到 30 秒后(合批)
+        timeout = max(0.5, min(next_due - now, 30.0))
+        if _WAKE.wait(timeout):
+            _WAKE.clear()
+            next_due = min(next_due, time.time() + 30.0)
 
 
 def start() -> None:
-    """幂等启动后台发送线程;未开启时什么都不做。"""
+    """幂等启动后台发送线程;未开启或没配服务端时什么都不做。"""
     global _THREAD
-    if not _conf()["enabled"]:
+    if not enabled():
         return
     if _THREAD and _THREAD.is_alive():
+        # 线程还活着(可能刚被 stop 过):清掉停止位再叫醒它,
+        # 别再起第二个 —— 以前这里直接 return,stop 后立刻 start 会
+        # 留下一个 _STOP 已置位、永远不干活的僵尸线程。
+        _STOP.clear()
+        _WAKE.set()
         return
     _STOP.clear()
+    _WAKE.clear()
     _THREAD = threading.Thread(target=_loop, name="feedback", daemon=True)
     _THREAD.start()
 
 
 def stop() -> None:
     _STOP.set()
+    _WAKE.set()                    # 别让它卡在等待里
 
 
 def state() -> dict:
-    return {"enabled": enabled(), "queued": _count()}
+    alive = bool(_THREAD and _THREAD.is_alive())
+    try:
+        from . import cloud
+        cloud_ok = cloud.enabled()
+    except Exception:  # noqa: BLE001
+        cloud_ok = False
+    return {"enabled": enabled(), "queued": _count(),
+            "worker": alive, "cloud": cloud_ok,
+            "switch": bool(_conf()["enabled"]),
+            "interval": int(_conf()["interval"])}
 
 
 # ---------------------------------------------------------------- 群体先验
