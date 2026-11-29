@@ -465,8 +465,12 @@ def step_pick(fp, account: str = "default") -> None:
             return
         rid = ap.save_run(rep, note="daily_maintain")
         rec = ap.record_picks(rep, account=account)
+        # 19:00 和 21:30 都会跑,第二遍全是重复的 —— 要写清楚是「已有」不是「没有」
+        skip = int(rec.get("skipped") or 0)
         log(f"  {rep.get('day')} 池 {rep.get('universe')} 只 / 可买 "
-            f"{rep.get('n_cand')} 只 / 批次 #{rid} / 预测 {len(rec.get('ids') or [])} 条",
+            f"{rep.get('n_cand')} 只 / 批次 #{rid} / 新记 "
+            f"{len(rec.get('ids') or [])} 条"
+            + (f"(当日已有 {skip} 条,跳过)" if skip else ""),
             fp)
     except Exception as e:  # noqa: BLE001
         log(f"  失败:{type(e).__name__}: {str(e)[:120]}", fp)

@@ -54,7 +54,7 @@ FACTOR_LABEL = {
     "mom20": "20日动量", "mom60": "60日动量", "rev5": "5日反转",
     "lowvol20": "低波动", "amtheat": "成交额热度", "matrend": "均线多头",
     "breakout20": "20日突破", "cmf20": "资金流CMF", "pos60": "价格位置",
-    "beta20": "20日Beta", "resi20": "残差动量", "kmid": "K线实体",
+    "beta20": "20日贝塔", "resi20": "残差动量", "kmid": "K线实体",
     "vwapdev5": "VWAP偏离",
 }
 
@@ -584,8 +584,21 @@ def record_picks(rep: dict, account: str = "default") -> dict:
     """把候选写进 sl_predictions 并回传云端。返回 {ok, ids, failed}。"""
     from . import predict_learn as pl
     log = pl.PredictLog(account)
-    ids, bad = [], []
+    # 同一天重跑(19:00 + 21:30)不能重复记,否则准确率统计被同一批样本灌水
+    day = str(rep.get("day") or "")
+    existing: set[str] = set()
+    try:
+        rows = pl._db().conn.execute(
+            "SELECT DISTINCT code FROM sl_predictions WHERE account=? AND day=? "
+            "AND strategy='pick'", (account, day)).fetchall()
+        existing = {str(r["code"]) for r in rows}
+    except Exception:  # noqa: BLE001
+        existing = set()
+    ids, bad, skipped = [], [], 0
     for row in rep.get("rows") or []:
+        if str(row.get("code")) in existing:
+            skipped += 1
+            continue
         try:
             note = (f"pick|{rep.get('verdict', '')}"
                     f"|exp={float(row.get('exp') or 0):.4f}"
@@ -595,7 +608,7 @@ def record_picks(rep: dict, account: str = "default") -> dict:
                                   strategy="pick"))
         except Exception as e:  # noqa: BLE001
             bad.append({"code": row.get("code"), "error": str(e)[:100]})
-    return {"ok": bool(ids), "ids": ids, "failed": bad}
+    return {"ok": bool(ids), "ids": ids, "failed": bad, "skipped": skipped}
 
 
 def hold_report(p: dict | None = None, days: int = DAYS,
