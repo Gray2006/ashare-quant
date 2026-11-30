@@ -22,6 +22,26 @@ def mark(level: str, item: str, detail: str) -> None:
     print(f"[{level:>4}] {item:<28} {detail}", flush=True)
 
 
+def expected_last_trading_day(now=None) -> str:
+    """最近一个「收盘后本该已经有数据」的交易日(不含节假日)。
+
+    为什么需要:原来拿 `today[:8]` 和最新日期比字符串,跨月就误报。
+    更根本的是——凌晨跑自检时当天还没开盘,要求「最新=今天」必然报 WARN,
+    这种狼来了会让人习惯性忽略 WARN。
+    """
+    import datetime as dt
+    now = now or dt.datetime.now()
+    day = now.date()
+    # 收盘 15:00,留半小时给入库
+    if day.weekday() < 5 and (now.hour, now.minute) >= (15, 30):
+        cand = day
+    else:
+        cand = day - dt.timedelta(days=1)
+    while cand.weekday() >= 5:
+        cand -= dt.timedelta(days=1)
+    return cand.isoformat()
+
+
 def check_db() -> None:
     from quantlab.data.store import store
     db = ROOT / "data" / "quantlab.db"
@@ -50,8 +70,9 @@ def check_db() -> None:
             "select max(bar_time) from kline_cache where klt=101 and fqt=1"
         ).fetchone()[0]
         today = time.strftime("%Y-%m-%d")
-        mark(OK if last and last >= today[:8] else WARN, "日线新鲜度",
-             f"最新 {last} / 今天 {today}")
+        expect = expected_last_trading_day()
+        mark(OK if last and last >= expect else WARN, "日线新鲜度",
+             f"最新 {last} / 应到 {expect}(今天 {today})")
 
         # 最近 5 个交易日的每日覆盖 —— 只看总数会被「历史很全、最近很空」骗过。
         # 2026-11-25 就是这么发现的:11-18 之前每天 5226 只,之后只剩 778 只。
