@@ -178,18 +178,24 @@ def step_min5(fp, top: int = 300) -> None:
         codes = merged
         st = store()
         ok, fail = 0, 0
+        first_err = ""
         for i, code in enumerate(codes, 1):
             try:
                 bars = fetch(code)
                 if bars:
                     st.save_kline(code, 5, 1, bars)
                     ok += 1
-            except Exception:  # noqa: BLE001
+            except Exception as e:  # noqa: BLE001
                 fail += 1
+                # 一条都不成功的时候,「完成:0/431」什么信息都没有 —— 留个首个错误
+                if not first_err:
+                    first_err = f"{type(e).__name__}: {str(e)[:120]}"
             if i % 50 == 0:
                 log(f"  {i}/{len(codes)} 成功 {ok} 失败 {fail}", fp)
             _t.sleep(0.25)
         log(f"  完成:{ok}/{len(codes)}", fp)
+        if ok == 0 and first_err:
+            log(f"  ⚠ 全部失败,首个错误:{first_err}", fp)
     except Exception as e:  # noqa: BLE001
         log(f"  失败:{type(e).__name__}: {str(e)[:120]}", fp)
 
@@ -230,6 +236,9 @@ def step_news(fp, top: int = 300) -> None:
         notice = sum(v[1] for v in res.values())
         log(f"  {len(res)} 只 / {_t.time() - t0:.0f}s:"
             f"新闻 +{news} 条,公告 +{notice} 条", fp)
+        if news == 0 and notice == 0:
+            # 一条都没抓到通常是对端拒绝/网络断了,和「今天没新闻」不是一回事
+            log("  ⚠ 一只都没抓到,检查网络或对端限流", fp)
     except Exception as e:  # noqa: BLE001
         log(f"  失败:{type(e).__name__}: {str(e)[:120]}", fp)
 
