@@ -194,6 +194,46 @@ def step_min5(fp, top: int = 300) -> None:
         log(f"  失败:{type(e).__name__}: {str(e)[:120]}", fp)
 
 
+def step_news(fp, top: int = 300) -> None:
+    """按成交额批量抓新闻/公告。
+
+    为什么加这一步:新闻这条线一直做不了横截面,不是数据源不行,是只抓了
+    forecast 那几十只预测目标 —— 覆盖 1.2%。实测 8 线程抓 300 只约 40 秒,
+    一次能补进两万多条历史新闻。成本可以忽略,覆盖率上不去的唯一原因就是没抓。
+    """
+    log(f"⑫ 新闻/公告采集(成交额前 {top} 只)…", fp)
+    if int(top) <= 0:
+        log("  未开启(--news-top 0)", fp)
+        return
+    try:
+        import time as _t
+
+        from tools.fetch_min5 import top_liquid
+
+        from quantlab.data import newsdb
+
+        codes = top_liquid(int(top))
+        if not codes:
+            log("  取不到票列表", fp)
+            return
+        t0 = _t.time()
+        state = {"last": 0}
+
+        def progress(done: int, total: int) -> None:
+            if done - state["last"] >= 100:
+                state["last"] = done
+                log(f"  {done}/{total}", fp)
+
+        res = newsdb.prefetch(codes, pages=1, notices=40, workers=8,
+                              progress=progress)
+        news = sum(v[0] for v in res.values())
+        notice = sum(v[1] for v in res.values())
+        log(f"  {len(res)} 只 / {_t.time() - t0:.0f}s:"
+            f"新闻 +{news} 条,公告 +{notice} 条", fp)
+    except Exception as e:  # noqa: BLE001
+        log(f"  失败:{type(e).__name__}: {str(e)[:120]}", fp)
+
+
 def step_intraday(fp, top: int = 300) -> None:
     """补小时线(scale=60,约 1 年窗口)。默认不跑:日内结构空间已证否,
     只有还想继续挖这个信息集时才加 --intraday。"""
@@ -602,6 +642,10 @@ def main() -> int:
                     help="跳过 LLM 假设生成(默认按 config 开关)")
     ap.add_argument("--skip-equity", action="store_true",
                     help="跳过模拟账户权益快照")
+    ap.add_argument("--skip-news", action="store_true",
+                    help="跳过新闻/公告批量采集")
+    ap.add_argument("--news-top", type=int, default=300,
+                    help="新闻采集覆盖多少只(按成交额,0=关闭)")
     ap.add_argument("--factor-limit", type=int, default=8)
     args = ap.parse_args()
 
@@ -631,6 +675,8 @@ def main() -> int:
             run("verify", step_verify)
         if not args.skip_min5:
             run("min5", step_min5, args.min5_top)
+        if not args.skip_news:
+            run("news", step_news, args.news_top)
         if args.intraday:
             run("intraday", step_intraday, args.intraday_top)
         if not args.skip_promote:
