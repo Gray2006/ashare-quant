@@ -357,20 +357,30 @@ def verify_next_day(profile: str | None = None, run_id: int | None = None,
         return {"ok": False, "why": "没有日线数据", "checked": 0}
     df["bar_time"] = pd.to_datetime(df["bar_time"]).dt.date
 
-    done = {(r["day"], r["code"]) for r in st.conn.execute(
-        "SELECT day,code FROM pick_verify WHERE t1_ret IS NOT NULL")}
+    # 已完成集合必须和唯一键同构 (day, code, profile)。
+    # 以前只按 (day, code) 判,同一只票被稳健档和攻击档同时选中时,
+    # 验完 steady 就把 attack 那条也当成「已完成」跳过了 —— 2026-12-01
+    # 重建时表现为 attack 档 51 条全丢。
+    done = {(r["day"], r["code"], r["profile"]) for r in st.conn.execute(
+        "SELECT day,code,profile FROM pick_verify WHERE t1_ret IS NOT NULL")}
 
     n_ok = 0
     for rec in preds:
         day = str(rec.get("day") or "")
         code = str(rec.get("code") or "")
-        if not day or not code or (day, code) in done:
+        if not day or not code:
             continue
         note = str(rec.get("note") or "")
         if "pick|" not in note:      # 只验涨幅预选的,不碰走势预判
             continue
-        prof = profile or _note_profile(note)
+        # 档位**永远**从 note 里读,profile 参数只当过滤条件。
+        # 以前写成 prof = profile or _note_profile(note),传入 profile 时
+        # 就把 note 里的真实档位覆盖了 —— 于是 verify_next_day(profile="steady")
+        # 会把 attack 的预测全部标成 steady,而 attack 那一轮又全跳过。
+        prof = _note_profile(note)
         if profile and prof != profile:
+            continue
+        if (day, code, prof) in done:
             continue
         g = df[df["code"] == code].sort_values("bar_time")
         if g.empty:
