@@ -93,6 +93,10 @@ CREATE TABLE IF NOT EXISTS pick_verify (
     verified  REAL
 );
 CREATE INDEX IF NOT EXISTS idx_pv_day ON pick_verify(day, profile);
+-- 同一 (day, code, profile) 只能有一条:并发写入时靠它去重,
+-- 不重复依赖应用层的「已完成集合」判断(那个有竞态窗口)
+CREATE UNIQUE INDEX IF NOT EXISTS uq_pv_day_code_profile
+    ON pick_verify(day, code, profile);
 CREATE TABLE IF NOT EXISTS pick_params (
     id      INTEGER PRIMARY KEY AUTOINCREMENT,
     ts      REAL,
@@ -391,7 +395,11 @@ def verify_next_day(profile: str | None = None, run_id: int | None = None,
         win = 1 if ret > ap.COST_ROUND_TRIP else 0
         hit = 1 if ret >= tgt else 0
         with st.conn as c:
-            c.execute("INSERT INTO pick_verify(run_id,profile,day,code,score,sigma,"
+            # OR IGNORE 配合 uq_pv_day_code_profile 唯一索引:
+            # 幂等检查读的是「已完成集合」,两个进程(gray-service + 本地维护)
+            # 同时跑时都会读到「还没验过」,以前就各插一条(11-24 那 5 只票
+            # 被记成 51 条,把所有统计压偏)。现在由数据库兜住。
+            c.execute("INSERT OR IGNORE INTO pick_verify(run_id,profile,day,code,score,sigma,"
                       "exp_abs,target,t1_ret,t1_high,t1_low,win,hit,verified) "
                       "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                       (run_id, prof, day, code, None, None, None, tgt,
