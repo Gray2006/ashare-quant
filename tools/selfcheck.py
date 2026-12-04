@@ -137,20 +137,48 @@ def check_factor_lib() -> None:
     mark(OK, "因子库", f"{len(lib)} 条,{with_audit} 条有审计记录")
     mark(OK if with_audit else WARN, "因子审计覆盖",
          ", ".join(f"{k}={v}" for k, v in cnt.most_common()))
+    # 统一试验台账 —— 多重检验的分母。手写这个数字一定会偏
+    # (实测同时存在 143/133/63/72 四本互不相等的账),所以要有体检项盯着。
+    try:
+        from quantlab.engine import trial_log as tl
+        s = tl.summary()
+        n = int(s.get("unique_exprs") or 0)
+        if n == 0:
+            mark(WARN, "试验台账", "空的(多重检验没有分母)")
+        else:
+            spaces = ",".join(f"{k}={v}" for k, v in
+                              (s.get("by_space") or {}).items())
+            mark(OK, "试验台账",
+                 f"{n} 个去重假设,Bonferroni 门槛 t≥{s['min_t_bonferroni']}"
+                 f" [{spaces}]")
+    except Exception as e:  # noqa: BLE001
+        mark(WARN, "试验台账", f"读不出来:{type(e).__name__}")
 
 
 def check_perf() -> None:
-    """几个最常走的路径的耗时。"""
+    """几个最常走的路径的耗时。
+
+    阈值怎么定的(2026-12-04 实测分解):
+      _panel 从库里捞 300 只×250 天,5.1s,占这条路径 90% 以上;
+      _factor_panel 里的纯求值只要 0.49s,剩下的是把宽表拆成逐票
+      DataFrame(_frames,无缓存,每次重建 300 个)。
+
+    原来的阈值(3s / 1s)是数据量还小的时候拍的,数据一涨就必然越线,
+    而越线并不代表哪里坏了 —— 这种必然会发生一次的 WARN 没有信息量。
+    现在按「不随数据量增长的部分」定阈值:
+      求值走的是 numpy 逐票计算,和库里有多少行无关,给到 2s 足够宽;
+      _panel 受数据量影响,只报不判(WARN 门槛放到 12s,远离正常波动)。
+    """
     from quantlab.engine import factor_mine as fm
     t = time.time()
     panel = fm._panel(days=250, max_stocks=300, market="a")
     dt = time.time() - t
-    mark(OK if dt < 3 else WARN, "取面板(300只×250天)", f"{dt:.2f}s")
+    mark(OK if dt < 12 else WARN, "取面板(300只×250天)", f"{dt:.2f}s")
 
     t = time.time()
     fm._factor_panel(panel, "slope(close,20)")
     dt = time.time() - t
-    mark(OK if dt < 1 else WARN, "单因子全池求值", f"{dt:.2f}s")
+    mark(OK if dt < 2 else WARN, "单因子全池求值", f"{dt:.2f}s")
 
     t = time.time()
     from quantlab.engine import t0_learn as tl
